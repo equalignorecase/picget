@@ -107,6 +107,7 @@ final class DesktopWindow: NSPanel {
 @MainActor
 final class WidgetCanvas: NSView {
     private let picture = CALayer()
+    private let indicator = CAShapeLayer()
     private var imageSize = CGSize.zero
 
     func present(_ image: CGImage?) {
@@ -120,9 +121,11 @@ final class WidgetCanvas: NSView {
     var settings: Widget
     var editing = false
     var geometryChanged: ((CGRect) -> Void)?
+    var snapMove: ((CGRect) -> CGRect)?
     var dropped: ((URL) -> Void)?
 
     private var anchor: (location: CGPoint, frame: CGRect, handle: ResizeEdge)?
+    private var hoveredHandle: ResizeEdge = []
     private var trackingArea: NSTrackingArea?
 
     private static let nwseCursor: NSCursor = {
@@ -151,6 +154,17 @@ final class WidgetCanvas: NSView {
         layer?.cornerCurve = .continuous
         picture.contentsGravity = .resize
         layer?.addSublayer(picture)
+        indicator.fillColor = nil
+        indicator.strokeColor = NSColor.white.withAlphaComponent(0.92).cgColor
+        indicator.lineWidth = 3.5
+        indicator.lineCap = .round
+        indicator.lineJoin = .round
+        indicator.shadowColor = NSColor.black.cgColor
+        indicator.shadowOpacity = 0.65
+        indicator.shadowRadius = 2.5
+        indicator.shadowOffset = .zero
+        indicator.opacity = 0
+        layer?.addSublayer(indicator)
         registerForDraggedTypes([.fileURL])
     }
 
@@ -222,17 +236,94 @@ final class WidgetCanvas: NSView {
         }
     }
 
+    private func updateIndicator() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        let active = anchor?.handle ?? hoveredHandle
+        guard (editing || !settings.locked), !active.isEmpty, bounds.width > 24, bounds.height > 24 else {
+            indicator.opacity = 0
+            indicator.path = nil
+            return
+        }
+
+        let w = bounds.width
+        let h = bounds.height
+        let inset: CGFloat = 5
+        let path = CGMutablePath()
+
+        if active.isCorner {
+            let maxReach = min(w, h) * 0.4 - inset
+            let r = min(max(4, settings.effectiveRadius(in: bounds.size) - inset), maxReach)
+            let reach = min(maxReach, r + min(12, min(w, h) * 0.1))
+
+            switch active {
+            case .bottomLeft:
+                path.move(to: CGPoint(x: inset, y: inset + reach))
+                path.addArc(tangent1End: CGPoint(x: inset, y: inset),
+                            tangent2End: CGPoint(x: inset + reach, y: inset), radius: r)
+                path.addLine(to: CGPoint(x: inset + reach, y: inset))
+            case .bottomRight:
+                path.move(to: CGPoint(x: w - inset - reach, y: inset))
+                path.addArc(tangent1End: CGPoint(x: w - inset, y: inset),
+                            tangent2End: CGPoint(x: w - inset, y: inset + reach), radius: r)
+                path.addLine(to: CGPoint(x: w - inset, y: inset + reach))
+            case .topLeft:
+                path.move(to: CGPoint(x: inset, y: h - inset - reach))
+                path.addArc(tangent1End: CGPoint(x: inset, y: h - inset),
+                            tangent2End: CGPoint(x: inset + reach, y: h - inset), radius: r)
+                path.addLine(to: CGPoint(x: inset + reach, y: h - inset))
+            case .topRight:
+                path.move(to: CGPoint(x: w - inset - reach, y: h - inset))
+                path.addArc(tangent1End: CGPoint(x: w - inset, y: h - inset),
+                            tangent2End: CGPoint(x: w - inset, y: h - inset - reach), radius: r)
+                path.addLine(to: CGPoint(x: w - inset, y: h - inset - reach))
+            default:
+                break
+            }
+        } else {
+            switch active {
+            case .left, .right:
+                let x = active == .left ? inset : w - inset
+                let span = min(56, max(16, h * 0.35))
+                let half = span / 2
+                path.move(to: CGPoint(x: x, y: h / 2 - half))
+                path.addLine(to: CGPoint(x: x, y: h / 2 + half))
+            case .bottom, .top:
+                let y = active == .bottom ? inset : h - inset
+                let span = min(56, max(16, w * 0.35))
+                let half = span / 2
+                path.move(to: CGPoint(x: w / 2 - half, y: y))
+                path.addLine(to: CGPoint(x: w / 2 + half, y: y))
+            default:
+                break
+            }
+        }
+
+        indicator.frame = bounds
+        indicator.path = path
+        indicator.opacity = 1
+    }
+
     private func updateCursor(for event: NSEvent) {
         if let anchor {
             (cursor(for: anchor.handle) ?? .arrow).set()
             return
         }
         guard editing || !settings.locked else {
+            hoveredHandle = []
+            updateIndicator()
             NSCursor.arrow.set()
             return
         }
         let point = convert(event.locationInWindow, from: nil)
-        (cursor(for: handle(at: point)) ?? .arrow).set()
+        let matched = handle(at: point)
+        if hoveredHandle != matched {
+            hoveredHandle = matched
+            updateIndicator()
+        }
+        (cursor(for: matched) ?? .arrow).set()
     }
 
     override func resetCursorRects() {
@@ -255,6 +346,7 @@ final class WidgetCanvas: NSView {
         layer?.backgroundColor = interactive ? CGColor(gray: 0, alpha: 0.004) : nil
         layer?.cornerRadius = settings.effectiveRadius(in: bounds.size)
         window?.invalidateCursorRects(for: self)
+        updateIndicator()
         guard imageSize.width > 0, imageSize.height > 0, bounds.width > 0, bounds.height > 0 else { return }
         if settings.mode == .stretch {
             picture.frame = bounds
@@ -290,6 +382,8 @@ final class WidgetCanvas: NSView {
 
     override func mouseExited(with event: NSEvent) {
         guard anchor == nil else { return }
+        hoveredHandle = []
+        updateIndicator()
         NSCursor.arrow.set()
     }
 
@@ -298,7 +392,12 @@ final class WidgetCanvas: NSView {
         let point = convert(event.locationInWindow, from: nil)
         let matchedHandle = handle(at: point)
         anchor = (NSEvent.mouseLocation, window.frame, matchedHandle)
-        if let cursor = cursor(for: matchedHandle) { cursor.set() }
+        hoveredHandle = matchedHandle
+        updateIndicator()
+        if !matchedHandle.isEmpty {
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            if let cursor = cursor(for: matchedHandle) { cursor.set() }
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -311,13 +410,15 @@ final class WidgetCanvas: NSView {
             freeCorner: event.modifierFlags.contains(.shift)
         )
         if let cursor = cursor(for: anchor.handle) { cursor.set() }
-        window.setFrame(frame, display: true)
+        let proposed = anchor.handle.isEmpty ? snapMove?(frame) ?? frame : frame
+        window.setFrame(proposed, display: true)
     }
 
     override func mouseUp(with event: NSEvent) {
         guard anchor != nil, let window else { return }
         anchor = nil
         updateCursor(for: event)
+        updateIndicator()
         geometryChanged?(window.frame)
     }
 

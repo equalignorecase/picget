@@ -31,7 +31,7 @@ struct Widget: Codable, Identifiable {
     var relativeOrigin: CGPoint?
     var opacity = 1.0
     var radius = 22.0
-    var mode = ContentMode.fill
+    var mode = ContentMode.stretch
     var zoom = 1.0
     var cropX = 0.0
     var cropY = 0.0
@@ -98,8 +98,39 @@ struct Widget: Codable, Identifiable {
         return frame
     }
 
+    static func snappedFrame(_ frame: CGRect, in screen: CGRect, near widgets: [CGRect]) -> CGRect {
+        let distance: CGFloat = 8
+
+        func snappedOrigin(at start: CGFloat, end: CGFloat, within lower: CGFloat, _ upper: CGFloat,
+                           widgetEdges: [CGFloat]) -> CGFloat {
+            let candidates = [lower - start, upper - end] + widgetEdges.flatMap { [$0 - start, $0 - end] }
+            let offset = candidates.filter {
+                abs($0) <= distance && $0 >= lower - start && $0 <= upper - end
+            }.min {
+                abs($0) == abs($1) ? $0 < $1 : abs($0) < abs($1)
+            }
+            return start + (offset ?? 0)
+        }
+
+        var result = frame
+        result.origin.x = snappedOrigin(at: frame.minX, end: frame.maxX, within: screen.minX, screen.maxX,
+                                        widgetEdges: widgets.flatMap { [$0.minX, $0.maxX] })
+        result.origin.y = snappedOrigin(at: frame.minY, end: frame.maxY, within: screen.minY, screen.maxY,
+                                        widgetEdges: widgets.flatMap { [$0.minY, $0.maxY] })
+        return result
+    }
+
     static func maximumRadius(in size: CGSize) -> Double {
         max(0, min(size.width, size.height) / 2)
+    }
+
+    static func initialSize(for imageWidth: Int, height imageHeight: Int, maxSide: Double = 260) -> CGSize {
+        guard imageWidth > 0, imageHeight > 0 else { return CGSize(width: 260, height: 200) }
+        let scale = maxSide / Double(max(imageWidth, imageHeight))
+        return CGSize(
+            width: max(48, (Double(imageWidth) * scale).rounded()),
+            height: max(48, (Double(imageHeight) * scale).rounded())
+        )
     }
 
     func effectiveRadius(in size: CGSize) -> Double {

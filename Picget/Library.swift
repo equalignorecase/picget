@@ -223,6 +223,7 @@ final class Library: NSObject, ObservableObject {
                 } else {
                     let filename = url.deletingPathExtension().lastPathComponent
                     var widget = Widget(asset: asset.id, name: filename.isEmpty ? "Image" : filename)
+                    widget.frame.size = Widget.initialSize(for: asset.width, height: asset.height)
                     widget.remote = remote ? url : nil
                     widget.fps = UserDefaults.standard.object(forKey: "defaultFPS") as? Double ?? 20
                     configuration.widgets.append(widget)
@@ -258,6 +259,15 @@ final class Library: NSObject, ObservableObject {
         let window = DesktopWindow(canvas: canvas)
         let id = widget.id
         canvas.geometryChanged = { [weak self] frame in self?.move(id, to: frame) }
+        canvas.snapMove = { [weak self] frame in
+            guard let self, let screen = Displays.screen(for: frame) else { return frame }
+            let neighbors = self.windows.compactMap { otherID, state -> CGRect? in
+                let window = state.window
+                guard otherID != id, window.isVisible, Displays.screen(for: window.frame) == screen else { return nil }
+                return window.frame
+            }
+            return Widget.snappedFrame(frame, in: screen.visibleFrame, near: neighbors)
+        }
         canvas.dropped = { [weak self] url in self?.add(url, replacing: id) }
         return Presentation(window: window, canvas: canvas)
     }

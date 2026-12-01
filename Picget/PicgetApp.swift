@@ -417,7 +417,7 @@ struct Management: View {
                 }
                 Button(tr("Reset Appearance")) {
                     library.change(widget.id) {
-                        $0.opacity = 1; $0.radius = 22; $0.mode = .fill
+                        $0.opacity = 1; $0.radius = 22; $0.mode = .stretch
                         $0.zoom = 1; $0.cropX = 0; $0.cropY = 0
                     }
                 }

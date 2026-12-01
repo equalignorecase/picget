@@ -56,6 +56,21 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(bottomRightFree, CGRect(x: 100, y: 80, width: 300, height: 120))
     }
 
+    func testMovingWidgetSnapsToNearbyScreenAndWidgetEdges() {
+        let screen = CGRect(x: -800, y: 24, width: 800, height: 600)
+        let neighbor = CGRect(x: -700, y: 100, width: 100, height: 80)
+        let nearScreen = CGRect(x: -795, y: 103, width: 60, height: 50)
+        XCTAssertEqual(Widget.snappedFrame(nearScreen, in: screen, near: [neighbor]),
+                       CGRect(x: -800, y: 100, width: 60, height: 50))
+
+        let nearNeighbor = CGRect(x: -594, y: 152, width: 60, height: 50)
+        XCTAssertEqual(Widget.snappedFrame(nearNeighbor, in: screen, near: [neighbor]),
+                       CGRect(x: -600, y: 152, width: 60, height: 50))
+
+        let away = CGRect(x: -580, y: 152, width: 60, height: 50)
+        XCTAssertEqual(Widget.snappedFrame(away, in: screen, near: [neighbor]), away)
+    }
+
     func testVersionComparison() {
         XCTAssertTrue(Updater.isNewerVersion("v0.1.1", than: "0.1.0"))
         XCTAssertTrue(Updater.isNewerVersion("v0.2", than: "0.1.9"))
@@ -63,5 +78,11 @@ final class ModelTests: XCTestCase {
         XCTAssertFalse(Updater.isNewerVersion("v0.1.0", than: "0.1.0"))
         XCTAssertFalse(Updater.isNewerVersion("0.1", than: "0.1.0"))
         XCTAssertFalse(Updater.isNewerVersion("0.0.9", than: "0.1.0"))
+    }
+
+    func testInitialSizeMatchesImageAspectRatio() {
+        XCTAssertEqual(Widget.initialSize(for: 1000, height: 1000), CGSize(width: 260, height: 260))
+        XCTAssertEqual(Widget.initialSize(for: 1600, height: 800), CGSize(width: 260, height: 130))
+        XCTAssertEqual(Widget.initialSize(for: 500, height: 1000), CGSize(width: 130, height: 260))
     }
 }
