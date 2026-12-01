@@ -43,13 +43,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let library = Library(root: root)
         self.library = library
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let url = Bundle.main.url(forResource: "Picget", withExtension: "icns"),
-           let icon = NSImage(contentsOf: url) {
-            icon.size = NSSize(width: 18, height: 18)
-            status?.button?.image = icon
-        } else {
-            status?.button?.image = NSImage(systemSymbolName: "photo.on.rectangle", accessibilityDescription: "Picget")
-        }
+        let icon = NSImage(systemSymbolName: "photo.on.rectangle", accessibilityDescription: "Picget")
+        icon?.isTemplate = true
+        status?.button?.image = icon
         status?.button?.setAccessibilityLabel("Picget")
         let menu = NSMenu()
         for (title, selector) in [
