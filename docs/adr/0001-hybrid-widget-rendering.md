@@ -1,0 +1,3 @@
+# Hybrid Core Animation and SwiftUI Widget Rendering
+
+Picget's desktop performance targets require minimal idle memory and near-zero CPU for static and animated image widgets, while new widget kinds (Clock, Countdown, Sticky Note) benefit from native typography, layout, and lightweight controls. We keep Image and Slideshow rendering on pure Core Animation (`CALayer`) and host SwiftUI views (`NSHostingView`) inside the existing `WidgetCanvas` for Clock, Countdown, and Sticky Note. This preserves `DesktopWindow` geometry, edge/corner resizing, snapping, and hover chrome uniformly across all widget kinds without paying SwiftUI hosting overhead on image-only setups.

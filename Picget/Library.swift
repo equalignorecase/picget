@@ -16,6 +16,7 @@ final class Library: NSObject, ObservableObject {
     @Published var freeze: Bool {
         didSet { UserDefaults.standard.set(freeze, forKey: "freeze"); synchronize() }
     }
+    var onEditWidget: ((UUID) -> Void)?
 
     private let root: URL
     private let assets: Assets
@@ -54,7 +55,8 @@ final class Library: NSObject, ObservableObject {
         for name in [NSApplication.didChangeScreenParametersNotification,
                       Notification.Name.NSProcessInfoPowerStateDidChange,
                       NSWindow.didChangeBackingPropertiesNotification,
-                      NSWindow.didChangeOcclusionStateNotification] {
+                      NSWindow.didChangeOcclusionStateNotification,
+                      UserDefaults.didChangeNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(systemEvent(_:)), name: name, object: nil)
         }
         let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
@@ -89,7 +91,7 @@ final class Library: NSObject, ObservableObject {
             do {
                 let data = try Data(contentsOf: url)
                 var saved = try JSONDecoder().decode(Configuration.self, from: data)
-                guard saved.version == 1,
+                guard (1...Configuration.currentVersion).contains(saved.version),
                       Set(saved.widgets.map(\.id)).count == saved.widgets.count,
                       saved.assets.allSatisfy({ key, asset in
                           key == asset.id && ["png", "jpg", "gif"].contains(asset.format) &&
@@ -98,6 +100,7 @@ final class Library: NSObject, ObservableObject {
                           asset.ends.first.map { $0 > 0 } == true &&
                           zip(asset.ends, asset.ends.dropFirst()).allSatisfy { $0 < $1 }
                       }) else { throw PicgetError.configuration }
+                saved.version = Configuration.currentVersion
                 for index in saved.widgets.indices { saved.widgets[index].validate() }
                 configuration = saved
                 if url == backup {
@@ -130,9 +133,12 @@ final class Library: NSObject, ObservableObject {
         guard storageWritable else { return }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let references = Set(configuration.widgets.map(\.asset))
+            let references = configuration.widgets.reduce(into: Set<UUID>()) { result, widget in
+                result.formUnion(widget.referencedAssets)
+            }
             let removed = configuration.assets.filter { !references.contains($0.key) }
             var snapshot = configuration
+            snapshot.version = Configuration.currentVersion
             snapshot.assets = snapshot.assets.filter { references.contains($0.key) }
             let previous = try? Data(contentsOf: primary)
             let priorBackup = (try? Data(contentsOf: backup)).flatMap {
@@ -151,6 +157,17 @@ final class Library: NSObject, ObservableObject {
             logger.error("Configuration save failed")
             self.error = "Picget could not save your widgets."
         }
+    }
+
+    @discardableResult
+    func createWidget(kind: WidgetKind, name: String) -> UUID {
+        var widget = Widget(kind: kind, name: name)
+        widget.fps = UserDefaults.standard.object(forKey: "defaultFPS") as? Double ?? 20
+        widget.validate()
+        configuration.widgets.append(widget)
+        synchronize()
+        saveSoon()
+        return widget.id
     }
 
     func change(_ id: UUID, _ mutate: (inout Widget) -> Void) {
@@ -191,6 +208,43 @@ final class Library: NSObject, ObservableObject {
         saveSoon()
     }
 
+    func stepSlideshow(_ id: UUID, delta: Int) {
+        change(id) { widget in
+            guard case .slideshow(var slideshow) = widget.kind, slideshow.assets.count > 1 else { return }
+            if slideshow.shuffle && delta > 0 {
+                let candidates = slideshow.assets.indices.filter { $0 != slideshow.currentIndex }
+                if let picked = candidates.randomElement() {
+                    slideshow.currentIndex = picked
+                }
+            } else {
+                let count = slideshow.assets.count
+                slideshow.currentIndex = ((slideshow.currentIndex + delta) % count + count) % count
+            }
+            widget.kind = .slideshow(slideshow)
+        }
+        if let state = windows[id] {
+            state.slideshowDeadline = nil
+        }
+        synchronize()
+    }
+
+    func removeSlideshowAsset(_ id: UUID, assetID: UUID) {
+        change(id) { widget in
+            guard case .slideshow(var slideshow) = widget.kind else { return }
+            slideshow.assets.removeAll { $0 == assetID }
+            widget.kind = .slideshow(slideshow)
+        }
+    }
+
+    func toggleChecklistItem(_ id: UUID, itemID: UUID) {
+        change(id) { widget in
+            guard case .note(var note) = widget.kind,
+                  let idx = note.items.firstIndex(where: { $0.id == itemID }) else { return }
+            note.items[idx].completed.toggle()
+            widget.kind = .note(note)
+        }
+    }
+
     func thumbnail(_ id: UUID, pixels: Int) async -> CGImage? {
         guard let asset = configuration.assets[id] else { return nil }
         return try? await decoder.decode(asset: asset, directory: assetDirectory, pixels: pixels, index: 0)
@@ -199,6 +253,10 @@ final class Library: NSObject, ObservableObject {
     func cancelImport() { importTask?.cancel() }
 
     func add(_ url: URL, replacing id: UUID? = nil, remote: Bool = false) {
+        if !remote {
+            addFiles([url], targetID: id)
+            return
+        }
         guard importTask == nil else { error = PicgetError.busy.localizedDescription; return }
         guard storageWritable else { error = PicgetError.configuration.localizedDescription; return }
         importing = true
@@ -208,23 +266,31 @@ final class Library: NSObject, ObservableObject {
             guard let self else { return }
             defer { importTask = nil; importing = false; progress = nil }
             do {
-                let asset: Asset
-                if remote {
-                    asset = try await assets.importRemote(url, existing: existing) { [weak self] value in
-                        await self?.setProgress(value)
-                    }
-                } else {
-                    asset = try await assets.importFile(url, existing: existing)
+                let asset = try await assets.importRemote(url, existing: existing) { [weak self] value in
+                    await self?.setProgress(value)
                 }
                 configuration.assets[asset.id] = asset
                 if let id {
-                    change(id) { $0.asset = asset.id; $0.remote = remote ? url : nil }
+                    change(id) { widget in
+                        if case .image = widget.kind {
+                            widget.kind = .image(asset: asset.id)
+                            widget.remote = url
+                        } else if case .slideshow(var slideshow) = widget.kind {
+                            if slideshow.assets.count < SlideshowSettings.maxAssets {
+                                slideshow.assets.append(asset.id)
+                            }
+                            widget.kind = .slideshow(slideshow)
+                        } else {
+                            widget.backdrop.style = .image
+                            widget.backdrop.imageAsset = asset.id
+                        }
+                    }
                     saveSoon()
                 } else {
                     let filename = url.deletingPathExtension().lastPathComponent
                     var widget = Widget(asset: asset.id, name: filename.isEmpty ? "Image" : filename)
                     widget.frame.size = Widget.initialSize(for: asset.width, height: asset.height)
-                    widget.remote = remote ? url : nil
+                    widget.remote = url
                     widget.fps = UserDefaults.standard.object(forKey: "defaultFPS") as? Double ?? 20
                     configuration.widgets.append(widget)
                     synchronize()
@@ -239,6 +305,131 @@ final class Library: NSObject, ObservableObject {
                 self.error = (error as? PicgetError)?.localizedDescription ?? "Picget could not import the image. Check the file or connection and try again."
             }
         }
+    }
+
+    func addFiles(_ urls: [URL], targetID: UUID? = nil, forceSlideshow: Bool = false, asBackdrop: Bool = false) {
+        guard !urls.isEmpty else { return }
+        guard importTask == nil else { error = PicgetError.busy.localizedDescription; return }
+        guard storageWritable else { error = PicgetError.configuration.localizedDescription; return }
+
+        let expanded = Self.expandMediaURLs(urls, limit: SlideshowSettings.maxAssets)
+        guard !expanded.files.isEmpty else {
+            error = PicgetError.invalidImage.localizedDescription
+            return
+        }
+
+        let makeSlideshow = forceSlideshow || expanded.wasDirectory || expanded.files.count > 1
+        importing = true
+        progress = expanded.files.count > 1 ? 0 : nil
+
+        importTask = Task { [weak self] in
+            guard let self else { return }
+            defer { importTask = nil; importing = false; progress = nil }
+            var imported: [Asset] = []
+            var existing = Array(configuration.assets.values)
+            var lastError: Error?
+
+            for (index, fileURL) in expanded.files.enumerated() {
+                if Task.isCancelled { return }
+                do {
+                    let asset = try await assets.importFile(fileURL, existing: existing)
+                    configuration.assets[asset.id] = asset
+                    if !existing.contains(where: { $0.id == asset.id }) {
+                        existing.append(asset)
+                    }
+                    imported.append(asset)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    lastError = error
+                }
+                if expanded.files.count > 1 {
+                    progress = Double(index + 1) / Double(expanded.files.count)
+                }
+            }
+
+            guard let first = imported.first else {
+                logger.error("Image import failed")
+                self.error = (lastError as? PicgetError)?.localizedDescription
+                    ?? "Picget could not import the image. Check the file or connection and try again."
+                return
+            }
+
+            if let targetID {
+                change(targetID) { widget in
+                    if asBackdrop || !widget.isMediaKind {
+                        widget.backdrop.style = .image
+                        widget.backdrop.imageAsset = first.id
+                    } else if case .slideshow(var slideshow) = widget.kind {
+                        let remaining = max(0, SlideshowSettings.maxAssets - slideshow.assets.count)
+                        slideshow.assets.append(contentsOf: imported.prefix(remaining).map(\.id))
+                        widget.kind = .slideshow(slideshow)
+                    } else {
+                        widget.kind = .image(asset: first.id)
+                        widget.remote = nil
+                    }
+                }
+                saveSoon()
+            } else if makeSlideshow {
+                let title = expanded.folderName ?? "Slideshow"
+                let slideshow = SlideshowSettings(
+                    assets: Array(imported.prefix(SlideshowSettings.maxAssets).map(\.id)),
+                    currentIndex: 0,
+                    intervalSeconds: 30,
+                    shuffle: false
+                )
+                var widget = Widget(kind: .slideshow(slideshow), name: title)
+                widget.frame.size = Widget.initialSize(for: first.width, height: first.height)
+                widget.fps = UserDefaults.standard.object(forKey: "defaultFPS") as? Double ?? 20
+                configuration.widgets.append(widget)
+                synchronize()
+                saveSoon()
+            } else {
+                let filename = expanded.files[0].deletingPathExtension().lastPathComponent
+                var widget = Widget(asset: first.id, name: filename.isEmpty ? "Image" : filename)
+                widget.frame.size = Widget.initialSize(for: first.width, height: first.height)
+                widget.fps = UserDefaults.standard.object(forKey: "defaultFPS") as? Double ?? 20
+                configuration.widgets.append(widget)
+                synchronize()
+                saveSoon()
+            }
+        }
+    }
+
+    nonisolated static func expandMediaURLs(_ urls: [URL], limit: Int) -> (files: [URL], wasDirectory: Bool, folderName: String?) {
+        let supported = Set(["png", "jpg", "jpeg", "gif"])
+        let fm = FileManager.default
+        var files: [URL] = []
+        var wasDirectory = false
+        var folderName: String?
+
+        for url in urls where url.isFileURL {
+            var isDir: ObjCBool = false
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                wasDirectory = true
+                if folderName == nil { folderName = url.lastPathComponent }
+                if let entries = try? fm.contentsOfDirectory(
+                    at: url,
+                    includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    let matching = entries
+                        .filter { supported.contains($0.pathExtension.lowercased()) }
+                        .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                    for item in matching where files.count < limit {
+                        files.append(item)
+                    }
+                }
+            } else if supported.contains(url.pathExtension.lowercased()) {
+                if files.count < limit {
+                    files.append(url)
+                }
+            }
+        }
+        return (files, wasDirectory, folderName)
     }
 
     private func setProgress(_ value: Double) { progress = value }
@@ -268,8 +459,30 @@ final class Library: NSObject, ObservableObject {
             }
             return Widget.snappedFrame(frame, in: screen.visibleFrame, near: neighbors)
         }
-        canvas.dropped = { [weak self] url in self?.add(url, replacing: id) }
+        canvas.dropped = { [weak self] urls in self?.addFiles(urls, targetID: id) }
+        canvas.onDoubleClick = { [weak self] in self?.onEditWidget?(id) }
+        canvas.onStepSlideshow = { [weak self] delta in self?.stepSlideshow(id, delta: delta) }
+        canvas.onToggleChecklistItem = { [weak self] itemID in self?.toggleChecklistItem(id, itemID: itemID) }
+        canvas.onToggleLock = { [weak self] in self?.change(id) { $0.locked.toggle() } }
+        canvas.onDuplicate = { [weak self] in self?.duplicate(id) }
+        canvas.onHide = { [weak self] in self?.change(id) { $0.visible = false } }
+        canvas.onRequestDelete = { [weak self] in self?.confirmAndDelete(id) }
         return Presentation(window: window, canvas: canvas)
+    }
+
+    private func confirmAndDelete(_ id: UUID) {
+        guard let widget = configuration.widgets.first(where: { $0.id == id }) else { return }
+        let language = InterfaceLanguage(rawValue: UserDefaults.standard.string(forKey: "interfaceLanguage") ?? "") ?? .english
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = language.text("Delete this widget?")
+        alert.informativeText = widget.name
+        alert.addButton(withTitle: language.text("Delete Widget"))
+        alert.addButton(withTitle: language.text("Cancel"))
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            delete(id)
+        }
     }
 
     private func synchronize() {
@@ -284,8 +497,11 @@ final class Library: NSObject, ObservableObject {
             appliedReducedCache = lowPower
             Task { await decoder.reduceCache(lowPower) }
         }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let nowDate = Date()
+        let awake = screenAwake && machineAwake && sessionActive
+
         for widget in configuration.widgets where widget.visible {
-            guard let asset = configuration.assets[widget.asset] else { continue }
             let state = windows[widget.id] ?? makeWindow(widget)
             windows[widget.id] = state
             state.canvas.settings = widget
@@ -295,51 +511,109 @@ final class Library: NSObject, ObservableObject {
             let frame = Displays.position(widget)
             if !state.canvas.isDragging, state.window.frame != frame { state.window.setFrame(frame, display: true) }
             state.window.orderForEditing(editing)
+            state.canvas.refreshLiveContent(now: nowDate, reduced: lowPower)
             state.canvas.layoutPicture()
-            let pointScale = state.window.backingScaleFactor
-            let horizontal = frame.width * pointScale / Double(asset.width)
-            let vertical = frame.height * pointScale / Double(asset.height)
-            let renderScale = widget.mode == .fit ? min(horizontal, vertical) : max(horizontal, vertical)
-            let demand = Double(max(asset.width, asset.height)) * renderScale * (widget.mode == .crop ? widget.zoom : 1)
-            let pixels = min(4096, max(64, Int(ceil(demand / 64)) * 64))
-            let reset = state.asset != asset.id
-            if reset || state.pixels != pixels {
-                state.task?.cancel()
-                state.task = nil
-                state.generation &+= 1
-                state.asset = asset.id
-                state.pixels = pixels
-                if reset {
-                    state.started = nil
-                    state.elapsed = 0
-                    state.index = nil
-                    state.failed = false
-                    state.canvas.present(nil)
-                    state.finished = false
-                }
-                request(state, asset: asset, index: state.index ?? 0)
-            }
-            let eligible = asset.animated && !paused && screenAwake && machineAwake && sessionActive &&
-                widget.opacity > 0 && widget.playback != .paused && widget.playback != .firstFrame &&
-                !(reduced && freeze) && !state.finished && !state.failed &&
-                (widget.playback != .visible || state.window.occlusionState.contains(.visible))
-            if eligible, state.started == nil {
-                state.started = ProcessInfo.processInfo.systemUptime - state.elapsed
-                state.deadline = ProcessInfo.processInfo.systemUptime
-            } else if !eligible, let started = state.started {
-                state.elapsed = ProcessInfo.processInfo.systemUptime - started
-                state.started = nil
-                if state.index != nil {
+
+            // Decode media layer for Image, Slideshow, or Image Backdrop.
+            if let assetID = widget.primaryAsset, let asset = configuration.assets[assetID] {
+                let pointScale = state.window.backingScaleFactor
+                let horizontal = frame.width * pointScale / Double(asset.width)
+                let vertical = frame.height * pointScale / Double(asset.height)
+                let renderScale = (widget.isMediaKind && widget.mode == .fit)
+                    ? min(horizontal, vertical)
+                    : max(horizontal, vertical)
+                let demand = Double(max(asset.width, asset.height)) * renderScale *
+                    ((widget.isMediaKind && widget.mode == .crop) ? widget.zoom : 1)
+                let pixels = min(4096, max(64, Int(ceil(demand / 64)) * 64))
+                let reset = state.asset != asset.id
+                if reset || state.pixels != pixels {
                     state.task?.cancel()
                     state.task = nil
                     state.generation &+= 1
+                    state.asset = asset.id
+                    state.pixels = pixels
+                    if reset {
+                        state.started = nil
+                        state.elapsed = 0
+                        state.index = nil
+                        state.failed = false
+                        state.canvas.present(nil)
+                        state.finished = false
+                    }
+                    request(state, asset: asset, index: state.index ?? 0)
                 }
+                let gifEligible = asset.animated && !paused && awake &&
+                    widget.opacity > 0 && widget.playback != .paused && widget.playback != .firstFrame &&
+                    !(lowPower && freeze) && !state.finished && !state.failed &&
+                    (widget.playback != .visible || state.window.occlusionState.contains(.visible))
+                if gifEligible, state.started == nil {
+                    state.started = nowUptime - state.elapsed
+                    state.deadline = nowUptime
+                } else if !gifEligible, let started = state.started {
+                    state.elapsed = nowUptime - started
+                    state.started = nil
+                    if state.index != nil {
+                        state.task?.cancel()
+                        state.task = nil
+                        state.generation &+= 1
+                    }
+                }
+                if widget.playback == .firstFrame && state.index != 0 && state.task == nil && !state.failed {
+                    request(state, asset: asset, index: 0)
+                }
+            } else {
+                state.task?.cancel()
+                state.task = nil
+                state.generation &+= 1
+                state.asset = nil
+                state.started = nil
+                state.elapsed = 0
+                state.index = nil
+                state.failed = false
+                state.finished = false
+                state.canvas.present(nil)
             }
-            if widget.playback == .firstFrame && state.index != 0 && state.task == nil && !state.failed {
-                request(state, asset: asset, index: 0)
+
+            // Slideshow timer scheduling (paused in Low Power Mode or when paused/asleep).
+            if case .slideshow(let slideshow) = widget.kind,
+               slideshow.assets.count > 1, !paused, !lowPower, awake, widget.opacity > 0 {
+                if state.slideshowDeadline == nil {
+                    state.slideshowDeadline = nowUptime + slideshow.intervalSeconds
+                }
+            } else {
+                state.slideshowDeadline = nil
+            }
+
+            // Live clock / countdown scheduling (wall-clock aligned, 0 timers for Sticky Note).
+            switch widget.kind {
+            case .clock(let clock) where awake && widget.opacity > 0:
+                let interval = Self.nextClockInterval(from: nowDate, showSeconds: clock.showSeconds && !lowPower)
+                state.clockDeadline = nowUptime + interval
+            case .countdown(let countdown) where awake && widget.opacity > 0:
+                let interval = Self.nextCountdownInterval(from: nowDate, showTime: countdown.showTime)
+                state.clockDeadline = nowUptime + interval
+            default:
+                state.clockDeadline = nil
             }
         }
         schedule()
+    }
+
+    nonisolated static func nextClockInterval(from now: Date, showSeconds: Bool) -> Double {
+        let timestamp = now.timeIntervalSince1970
+        if showSeconds {
+            let remainder = timestamp.truncatingRemainder(dividingBy: 1.0)
+            return max(0.05, 1.0 - remainder)
+        }
+        let remainder = timestamp.truncatingRemainder(dividingBy: 60.0)
+        return max(0.5, 60.0 - remainder)
+    }
+
+    nonisolated static func nextCountdownInterval(from now: Date, showTime: Bool) -> Double {
+        let timestamp = now.timeIntervalSince1970
+        let step: Double = showTime ? 60.0 : 3600.0
+        let remainder = timestamp.truncatingRemainder(dividingBy: step)
+        return max(1.0, step - remainder)
     }
 
     private func request(_ state: Presentation, asset: Asset, index: Int) {
@@ -373,35 +647,78 @@ final class Library: NSObject, ObservableObject {
     private func schedule() {
         timer?.invalidate()
         timer = nil
-        guard let next = windows.values.filter({ $0.started != nil && $0.task == nil }).map(\.deadline).min() else { return }
-        let wake = Timer(timeInterval: max(0.001, next - ProcessInfo.processInfo.systemUptime), repeats: false) { [weak self] _ in
+        var deadlines: [Double] = []
+        for state in windows.values {
+            if state.started != nil && state.task == nil {
+                deadlines.append(state.deadline)
+            }
+            if let slide = state.slideshowDeadline {
+                deadlines.append(slide)
+            }
+            if let clock = state.clockDeadline {
+                deadlines.append(clock)
+            }
+        }
+        guard let next = deadlines.min() else { return }
+        let interval = max(0.001, next - ProcessInfo.processInfo.systemUptime)
+        let wake = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
-        wake.tolerance = 0.002
+        wake.tolerance = interval >= 5 ? 0.25 : 0.002
         timer = wake
         RunLoop.main.add(wake, forMode: .common)
     }
 
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
-        for state in windows.values {
-            guard let start = state.started, state.task == nil, state.deadline <= now + 0.001,
-                  let id = state.asset, let asset = configuration.assets[id],
-                  let duration = asset.ends.last else { continue }
-            let elapsed = max(0, now - start)
-            let widget = state.canvas.settings
-            guard let index = Playback.frame(at: elapsed, ends: asset.ends, loops: asset.loops) else {
-                state.started = nil
-                state.finished = true
-                if state.index != asset.ends.count - 1 { request(state, asset: asset, index: asset.ends.count - 1) }
-                continue
+        let nowDate = Date()
+        let lowPower = reduced
+        var slidesToAdvance: [UUID] = []
+
+        for (id, state) in windows {
+            // 1. GIF frame advancement
+            if let start = state.started, state.task == nil, state.deadline <= now + 0.001,
+               let assetID = state.asset, let asset = configuration.assets[assetID],
+               let duration = asset.ends.last {
+                let elapsed = max(0, now - start)
+                let widget = state.canvas.settings
+                if let index = Playback.frame(at: elapsed, ends: asset.ends, loops: asset.loops) {
+                    let limit = min(lowPower ? 10 : 60, widget.playback == .capped ? widget.fps : 60)
+                    let frameEnd = start + floor(elapsed / duration) * duration + asset.ends[index]
+                    state.deadline = max(frameEnd, now + 1 / limit)
+                    if state.index != index { request(state, asset: asset, index: index) }
+                } else {
+                    state.started = nil
+                    state.finished = true
+                    if state.index != asset.ends.count - 1 { request(state, asset: asset, index: asset.ends.count - 1) }
+                }
             }
-            let limit = min(reduced ? 10 : 60, widget.playback == .capped ? widget.fps : 60)
-            let frameEnd = start + floor(elapsed / duration) * duration + asset.ends[index]
-            state.deadline = max(frameEnd, now + 1 / limit)
-            if state.index != index { request(state, asset: asset, index: index) }
+
+            // 2. Slideshow rotation
+            if let slideDeadline = state.slideshowDeadline, slideDeadline <= now + 0.01 {
+                slidesToAdvance.append(id)
+            }
+
+            // 3. Clock / Countdown tick
+            if let clockDeadline = state.clockDeadline, clockDeadline <= now + 0.05 {
+                state.canvas.refreshLiveContent(now: nowDate, reduced: lowPower)
+                switch state.canvas.settings.kind {
+                case .clock(let clock):
+                    state.clockDeadline = now + Self.nextClockInterval(from: nowDate, showSeconds: clock.showSeconds && !lowPower)
+                case .countdown(let countdown):
+                    state.clockDeadline = now + Self.nextCountdownInterval(from: nowDate, showTime: countdown.showTime)
+                default:
+                    state.clockDeadline = nil
+                }
+            }
         }
-        schedule()
+
+        for id in slidesToAdvance {
+            stepSlideshow(id, delta: 1)
+        }
+        if slidesToAdvance.isEmpty {
+            schedule()
+        }
     }
 
     func shutdown() {
@@ -429,6 +746,8 @@ private final class Presentation {
     var started: Double?
     var elapsed = 0.0
     var deadline = 0.0
+    var slideshowDeadline: Double?
+    var clockDeadline: Double?
     var finished = false
     var failed = false
 

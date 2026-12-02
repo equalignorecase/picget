@@ -1,0 +1,3 @@
+# Configuration Schema v2 with Discriminated Widget Kind
+
+Configuration version 1 assumed every widget owned a single image `asset: UUID`, which cannot represent multi-asset slideshows or non-image widgets cleanly. We upgrade `Configuration` to schema version 2 with a discriminated `WidgetKind` payload (`image`, `slideshow`, `clock`, `countdown`, `note`) while retaining a backward-compatible decoder that migrates version 1 widgets to `.image` automatically on load and preserves the existing atomic backup snapshot. This avoids sparse nullable fields across unrelated widget kinds and keeps future widget additions additive.
